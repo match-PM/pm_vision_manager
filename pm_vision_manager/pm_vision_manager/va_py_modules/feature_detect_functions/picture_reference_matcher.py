@@ -44,8 +44,9 @@ class _ChamferSearchEngine:
         self.fine_angle_step = fine_angle_step
         self.min_visible_fraction = min_visible_fraction
         self.random_seed = random_seed
-        # Temporary per-call state used only by match_feature().
-        self._keypoint_focus_radius = 0.0
+        self.last_ncc_correlation = None
+        self.last_ncc_second_correlation = None
+        self.last_ncc_margin = None
 
     @staticmethod
     def _inclusive_angle_range(start, stop, step):
@@ -145,29 +146,8 @@ class _ChamferSearchEngine:
         return distance
 
     def template_points(self, template):
-
-        edge_source = template
-        offset_x = 0
-        offset_y = 0
-        if self._keypoint_focus_radius > 0 and self.reference_keypoint is not None:
-            # Crop before edge extraction. In gradient-percentile mode this is
-            # important: otherwise strong repetitive structures control the
-            # global threshold and a smaller distinctive feature may disappear.
-            full_h, full_w = self.template.shape[:2]
-            scale_x = template.shape[1] / float(full_w)
-            scale_y = template.shape[0] / float(full_h)
-            keypoint_x = float(self.reference_keypoint[0]) * scale_x
-            keypoint_y = float(self.reference_keypoint[1]) * scale_y
-            radius_x = max(2.0, self._keypoint_focus_radius * scale_x)
-            radius_y = max(2.0, self._keypoint_focus_radius * scale_y)
-            offset_x = max(0, int(np.floor(keypoint_x - radius_x)))
-            offset_y = max(0, int(np.floor(keypoint_y - radius_y)))
-            x1 = min(template.shape[1], int(np.ceil(keypoint_x + radius_x)))
-            y1 = min(template.shape[0], int(np.ceil(keypoint_y + radius_y)))
-            edge_source = template[offset_y:y1, offset_x:x1]
-
         edges = self._edges(
-            edge_source, ignore_border=self.ignore_border
+            template, ignore_border=self.ignore_border
         )
 
         # Suppress border of the cropped image
@@ -183,22 +163,13 @@ class _ChamferSearchEngine:
         )
 
         if len(pts) == 0:
-            keypoint_context = ""
-            if self.reference_keypoint is not None:
-                keypoint_context = (
-                    " near reference keypoint "
-                    f"({float(self.reference_keypoint[0]):.1f}, "
-                    f"{float(self.reference_keypoint[1]):.1f})"
-                )
             raise PictureReferenceMatcherError(
-                "No usable template edges detected"
-                f"{keypoint_context}. Choose a keypoint with visible "
-                "contrast inside the reference image."
+                "No usable edges detected in the complete reference image. "
+                "Choose a reference with visible contrast."
             )
 
         # y,x -> x,y
         pts = pts[:, ::-1]
-        pts += np.array([offset_x, offset_y])
 
         # Reduce points
         if len(pts) > self.max_template_points:
@@ -475,19 +446,32 @@ class _ChamferSearchEngine:
         self.last_result = None
         return self
 
-    def keypoint_ncc_seed(self, template=None, image=None,
-                          radius=80.0, angle_step=1.0):
-        """Find a global pose seed from a compact patch around the keypoint.
+    @staticmethod
+    def _correlation_peaks(correlation, count, suppression_radius):
+        """Return separated correlation maxima without modifying the input."""
+        work = correlation.copy()
+        peaks = []
+        radius = max(1, int(round(suppression_radius)))
+        for _ in range(max(0, int(count))):
+            _minimum, maximum, _min_location, location = cv2.minMaxLoc(work)
+            if not np.isfinite(maximum):
+                break
+            peaks.append((float(maximum), location))
+            x, y = location
+            x0 = max(0, x - radius)
+            x1 = min(work.shape[1], x + radius + 1)
+            y0 = max(0, y - radius)
+            y1 = min(work.shape[0], y + radius + 1)
+            work[y0:y1, x0:x1] = -np.inf
+        return peaks
 
-        This compares every pixel in the distinctive keypoint neighborhood with
-        normalized correlation. Long
-        repetitive template structures outside that neighborhood cannot dominate.
-        """
+    def keypoint_ncc_seed(self, template=None, image=None, angle_step=1.0):
+        """Find a global pose seed by correlating the complete reference."""
         if template is None:
             template = self.template
         if image is None:
             image = self.image
-        if self.reference_keypoint is None or radius <= 0:
+        if self.reference_keypoint is None:
             return None
 
         gray_template = self._to_gray(template)
@@ -495,19 +479,14 @@ class _ChamferSearchEngine:
         h, w = gray_template.shape
         keypoint_x = float(self.reference_keypoint[0])
         keypoint_y = float(self.reference_keypoint[1])
-        radius = float(radius)
-        x0 = max(0, int(np.floor(keypoint_x - radius)))
-        x1 = min(w, int(np.ceil(keypoint_x + radius)))
-        y0 = max(0, int(np.floor(keypoint_y - radius)))
-        y1 = min(h, int(np.ceil(keypoint_y + radius)))
-        patch = gray_template[y0:y1, x0:x1]
+        patch = gray_template
         if patch.shape[0] < 10 or patch.shape[1] < 10:
-            raise ValueError("keypoint NCC patch is too small")
+            raise ValueError("Reference image is too small for NCC matching")
         if patch.shape[0] > gray_image.shape[0] or patch.shape[1] > gray_image.shape[1]:
-            raise ValueError("keypoint NCC patch is larger than the search image")
+            raise ValueError("Reference image is larger than the search image")
 
         patch_center = ((patch.shape[1] - 1) / 2.0, (patch.shape[0] - 1) / 2.0)
-        patch_keypoint = np.array([keypoint_x - x0, keypoint_y - y0], dtype=np.float64)
+        patch_keypoint = np.array([keypoint_x, keypoint_y], dtype=np.float64)
         # Full-frame normalized correlation dominates runtime on large images.
         # Search globally at a derived lower resolution, then confirm the winning
         # neighborhood at native resolution. The following chamfer stage still
@@ -551,9 +530,8 @@ class _ChamferSearchEngine:
             ])
             rotated_offset = self.rotate_points(keypoint_offset[None, :], angle)[0]
             center_offset = (rotated_keypoint - rotated_offset) * search_scale
-            # A small patch can correlate with image borders, but such a seed
-            # would put the full reference center outside the image. Remove
-            # those impossible candidates before selecting the NCC maximum.
+            # Exclude candidates whose transformed reference center would be
+            # inconsistent with a valid full-reference placement.
             valid_x0 = max(0, int(np.ceil(-center_offset[0])))
             valid_y0 = max(0, int(np.ceil(-center_offset[1])))
             valid_x1 = min(correlation.shape[1], int(np.floor(search_image.shape[1] - center_offset[0])))
@@ -581,15 +559,16 @@ class _ChamferSearchEngine:
             coarse_candidates.append(candidate)
             if best is None or maximum > best[0]:
                 best = candidate
-        if best is None or search_scale == 1.0:
-            return best
+        if best is None:
+            return None
 
         # Recheck the strongest coarse angles over the complete native-resolution
         # image. Keeping global position verification avoids choosing a different
         # repeated structure merely because it looked stronger after reduction.
-        confirmed_best = None
+        confirmed_candidates = []
         keypoint_offset = np.array([keypoint_x - w / 2.0, keypoint_y - h / 2.0])
         strongest_angles = sorted(coarse_candidates, reverse=True)[:7]
+        peak_separation = max(8, int(round(min(h, w) * 0.05)))
         for _coarse_score, _center_x, _center_y, angle in strongest_angles:
             transform = cv2.getRotationMatrix2D(patch_center, -angle, 1.0)
             rotated_patch = cv2.warpAffine(
@@ -618,18 +597,42 @@ class _ChamferSearchEngine:
             correlation[valid_y1:, :] = -np.inf
             correlation[:, :valid_x0] = -np.inf
             correlation[:, valid_x1:] = -np.inf
-            _minimum, maximum, _min_location, max_location = cv2.minMaxLoc(correlation)
-            keypoint_abs = (
-                np.array(max_location, dtype=np.float64) + rotated_keypoint
+            for maximum, max_location in self._correlation_peaks(
+                    correlation, count=2,
+                    suppression_radius=peak_separation):
+                keypoint_abs = (
+                    np.array(max_location, dtype=np.float64) + rotated_keypoint
+                )
+                template_center = keypoint_abs - rotated_offset
+                confirmed_candidates.append((
+                    float(maximum), float(template_center[0]),
+                    float(template_center[1]), angle,
+                ))
+
+        if not confirmed_candidates:
+            return best
+
+        confirmed_candidates.sort(reverse=True)
+        confirmed_best = confirmed_candidates[0]
+        second = None
+        for candidate in confirmed_candidates[1:]:
+            separation = np.hypot(
+                candidate[1] - confirmed_best[1],
+                candidate[2] - confirmed_best[2],
             )
-            template_center = keypoint_abs - rotated_offset
-            candidate = (
-                float(maximum), float(template_center[0]),
-                float(template_center[1]), angle,
-            )
-            if confirmed_best is None or candidate[0] > confirmed_best[0]:
-                confirmed_best = candidate
-        return best if confirmed_best is None else confirmed_best
+            if separation >= peak_separation:
+                second = candidate
+                break
+
+        self.last_ncc_correlation = float(confirmed_best[0])
+        self.last_ncc_second_correlation = (
+            None if second is None else float(second[0])
+        )
+        self.last_ncc_margin = (
+            None if second is None
+            else float(confirmed_best[0] - second[0])
+        )
+        return confirmed_best
 
     @staticmethod
     def _orientation_representation(patch, mode):
@@ -739,12 +742,17 @@ class _ChamferSearchEngine:
         rotated_offset = self.rotate_points(offset[None, :], angle)[0]
         updated["template_center_x_abs"] = float(result["x_abs"] - rotated_offset[0])
         updated["template_center_y_abs"] = float(result["y_abs"] - rotated_offset[1])
+        updated["template_visible_fraction"] = self._template_visible_fraction(
+            template,
+            image,
+            updated["template_center_x_abs"],
+            updated["template_center_y_abs"],
+            angle,
+        )
         return updated
 
     def match_feature(self, template=None, image=None,
-                      position_radius=80.0,
                       position_angle_step=1.0,
-                      chamfer_focus_radius=None,
                       refine_xy_window=8.0,
                       orientation_region=None,
                       orientation_angle_step=0.1,
@@ -752,9 +760,9 @@ class _ChamferSearchEngine:
                       orientation_mode="gradient"):
         """Match any annotated reference feature without an image pose prior.
 
-        A compact patch around the reference keypoint finds position globally.
-        An independent, arbitrary reference-relative context rectangle estimates
-        orientation. Focused chamfer performs the final local position refinement.
+        The complete reference finds position globally. An independent,
+        arbitrary reference-relative context rectangle estimates orientation.
+        Full-reference chamfer performs the final local position refinement.
         ``orientation_region`` is ``(x, y, width, height)`` in template pixels;
         ``None`` uses the full reference image. Orientation is searched globally
         at ``orientation_angle_step`` and locally at ``orientation_refine_step``.
@@ -770,33 +778,26 @@ class _ChamferSearchEngine:
 
         self.template = template
         self.image = image
-        old_focus_radius = self._keypoint_focus_radius
-        try:
-            focus_radius = (
-                float(position_radius) if chamfer_focus_radius is None
-                else float(chamfer_focus_radius)
-            )
-            self._keypoint_focus_radius = focus_radius
-            seed = self.keypoint_ncc_seed(
-                template, image, radius=position_radius,
-                angle_step=position_angle_step,
-            )
-            if seed is None:
-                raise RuntimeError("Could not find a keypoint NCC seed")
-            _correlation, center_x, center_y, angle = seed
-            result = self._match_with_initial_pose(
-                center_x, center_y, angle, float(refine_xy_window),
-                template=template, image=image,
-            )
-            result = self._apply_context_angle(
-                result, template, image, orientation_region,
-                float(orientation_angle_step), float(orientation_refine_step),
-                orientation_mode,
-            )
-            self.last_result = result
-            return result
-        finally:
-            self._keypoint_focus_radius = old_focus_radius
+        seed = self.keypoint_ncc_seed(
+            template, image, angle_step=position_angle_step,
+        )
+        if seed is None:
+            raise RuntimeError("Could not find a full-reference NCC seed")
+        _correlation, center_x, center_y, angle = seed
+        result = self._match_with_initial_pose(
+            center_x, center_y, angle, float(refine_xy_window),
+            template=template, image=image,
+        )
+        result = self._apply_context_angle(
+            result, template, image, orientation_region,
+            float(orientation_angle_step), float(orientation_refine_step),
+            orientation_mode,
+        )
+        result["ncc_correlation"] = self.last_ncc_correlation
+        result["ncc_second_correlation"] = self.last_ncc_second_correlation
+        result["ncc_margin"] = self.last_ncc_margin
+        self.last_result = result
+        return result
 
     def _match_with_initial_pose(self,
                                  center_x,
@@ -912,7 +913,37 @@ class _ChamferSearchEngine:
             "reference_keypoint_x": keypoint_x,
             "reference_keypoint_y": keypoint_y,
             "image_size": (int(iw), int(ih)),
+            "template_visible_fraction": self._template_visible_fraction(
+                template, image, x, y, angle
+            ),
         }
+
+    @staticmethod
+    def _template_visible_fraction(template, image, center_x, center_y, angle):
+        """Return the fraction of the transformed reference inside the image."""
+        th, tw = template.shape[:2]
+        ih, iw = image.shape[:2]
+        if tw <= 1 or th <= 1 or iw <= 1 or ih <= 1:
+            return 0.0
+
+        center = (tw / 2.0, th / 2.0)
+        transform = cv2.getRotationMatrix2D(center, -float(angle), 1.0)
+        transform[0, 2] += float(center_x) - center[0]
+        transform[1, 2] += float(center_y) - center[1]
+        corners = np.array(
+            [[0, 0], [tw - 1, 0], [tw - 1, th - 1], [0, th - 1]],
+            dtype=np.float32,
+        ).reshape(-1, 1, 2)
+        transformed = cv2.transform(corners, transform).reshape(-1, 2)
+        image_bounds = np.array(
+            [[0, 0], [iw - 1, 0], [iw - 1, ih - 1], [0, ih - 1]],
+            dtype=np.float32,
+        )
+        visible_area, _intersection = cv2.intersectConvexConvex(
+            transformed.astype(np.float32), image_bounds
+        )
+        template_area = float((tw - 1) * (th - 1))
+        return float(np.clip(visible_area / template_area, 0.0, 1.0))
 
     def draw_result_on_canvas(self,
                               canvas,
@@ -1110,18 +1141,17 @@ class CoarseFineChamferMatcher:
        final orientation step; the class derives all coarser angle steps from it.
 
     2. Global position seed
-       A square grayscale patch around ``reference_keypoint`` is rotated across
-       the allowed angle range. Normalized cross-correlation searches a derived
-       lower-resolution copy of large input images, and the winning neighborhood
-       is confirmed at native resolution. This supplies an unconstrained global
-       position and approximate rotation without input-image pose metadata.
+       The complete grayscale reference is rotated across the allowed angle
+       range. Normalized cross-correlation searches a derived lower-resolution
+       copy of large input images, and the winning neighborhood is confirmed at
+       native resolution. The best spatially distinct alternative is retained as
+       an ambiguity measurement.
 
-    3. Focused coarse-to-fine chamfer position
-       Edge extraction is performed on the reference neighborhood before its
-       gradient threshold is calculated. This prevents large repetitive edges
-       elsewhere in the reference from suppressing the distinctive local feature.
-       At the coarsest pyramid level, chamfer distance searches only the derived
-       window around the correlation seed. Each following level doubles the pose
+    3. Full-reference coarse-to-fine chamfer position
+       Edge extraction and scoring use the complete reference, so the reported
+       quality measures the same context that identified the object. At the
+       coarsest pyramid level, chamfer distance searches only the derived window
+       around the correlation seed. Each following level doubles the pose
        coordinates and searches a smaller grid: first with two-pixel XY spacing,
        then with one-pixel spacing and a narrower angle range.
 
@@ -1174,8 +1204,7 @@ class CoarseFineChamferMatcher:
             5.0,
             max(1.0, min(1.0, max(0.1, accuracy * 10.0)) * 5.0),
         )
-        feature_radius = float(np.clip(round(minimum_size * 0.125), 48, 160))
-        refine_xy_window = float(np.clip(round(feature_radius * 0.10), 6, 16))
+        refine_xy_window = float(np.clip(round(minimum_size * 0.0125), 6, 16))
         max_template_points = int(np.clip(round(np.sqrt(height * width) * 2.3), 800, 2500))
         ignore_border = int(np.clip(round(minimum_size / 160.0), 2, 8))
 
@@ -1184,7 +1213,6 @@ class CoarseFineChamferMatcher:
             "edge_percentile": 98.0,
             "max_template_points": max_template_points,
             "ignore_border": ignore_border,
-            "feature_radius": feature_radius,
             "refine_xy_window": refine_xy_window,
             "position_angle_step": position_angle_step,
             "orientation_coarse_step": orientation_coarse_step,
@@ -1259,9 +1287,7 @@ class CoarseFineChamferMatcher:
         )
         engine.set_images(template, image)
         result = engine.match_feature(
-            position_radius=settings["feature_radius"],
             position_angle_step=settings["position_angle_step"],
-            chamfer_focus_radius=settings["feature_radius"],
             refine_xy_window=settings["refine_xy_window"],
             orientation_region=None,
             orientation_angle_step=settings["orientation_coarse_step"],
@@ -1387,6 +1413,10 @@ def picture_reference_matcher(
     score = float(result["score"])
     maximum = float(max_score_threshold)
     medium = maximum * 0.25
+    ncc_correlation = result.get("ncc_correlation")
+    ncc_second = result.get("ncc_second_correlation")
+    ncc_margin = result.get("ncc_margin")
+    visible_fraction = float(result.get("template_visible_fraction", 1.0))
     quality = "failed" if score > maximum else "medium" if score > medium else "good"
     image_processing_handler.set_quality_scores(
         "PictureReferenceMatcher",
@@ -1396,16 +1426,23 @@ def picture_reference_matcher(
             "max_score_threshold": maximum,
             "fit_quality": quality,
             "lower_score_is_better": True,
+            "ncc_correlation": ncc_correlation,
+            "ncc_second_correlation": ncc_second,
+            "ncc_margin": ncc_margin,
+            "template_visible_fraction": visible_fraction,
         },
     )
 
     derived = matcher.derived_settings
+    ncc_text = "n/a" if ncc_correlation is None else f"{float(ncc_correlation):.4f}"
+    margin_text = "n/a" if ncc_margin is None else f"{float(ncc_margin):.4f}"
     image_processing_handler.append_vision_process_debug(
         "PictureReferenceMatcher: "
         f"reference='{reference_path.name}', x={x:.2f}px, y={y:.2f}px, "
         f"angle={camera_angle:.3f}deg, score={score:.6f}, "
-        f"pyramid_levels={derived['pyramid_levels']}, "
-        f"feature_radius={derived['feature_radius']:.0f}px"
+        f"ncc={ncc_text}, ncc_margin={margin_text}, "
+        f"visible={visible_fraction:.3f}, "
+        f"pyramid_levels={derived['pyramid_levels']}"
     )
 
     if quality != "good":

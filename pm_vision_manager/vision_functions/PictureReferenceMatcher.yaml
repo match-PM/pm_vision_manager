@@ -1,10 +1,10 @@
 function_name: "PictureReferenceMatcher"
 description: >-
   Finds an annotated feature from a reference image anywhere in the current
-  image. Position is located globally and refined with focused chamfer matching;
-  rotation is estimated independently from the reference context. Search
-  pyramid, feature size, point sampling, coarse angle steps, and refinement
-  windows are derived automatically from the reference and requested accuracy.
+  image. Position and fit quality use the complete reference image through
+  normalized correlation and chamfer matching; rotation is refined independently.
+  Search pyramid, point sampling, coarse angle steps, and refinement windows are
+  derived automatically from the reference and requested accuracy.
 function_category: "Machine Vision"
 
 params:
