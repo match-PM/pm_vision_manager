@@ -5,6 +5,7 @@ from math import pi
 import math
 from copy import copy, deepcopy
 from typing import Union
+import yaml
 from rosidl_runtime_py.convert import message_to_ordereddict, get_message_slot_types
 import json
 from geometry_msgs.msg import Point
@@ -66,7 +67,7 @@ class ImageProcessingHandler:
     MODE_CROSSVAL = 2
     MODE_IMAGE_LOOP = 3
     
-    def __init__(self, logger = None):
+    def __init__(self, logger=None, ros_camera_interfaces=None):
         self._initial_image: np.ndarray = None
         self._processing_image: np.ndarray = None
         self._display_frame: np.ndarray = None
@@ -74,6 +75,7 @@ class ImageProcessingHandler:
         self.frame_visual_elements = None
         self.frame_buffer = []
         self.logger = logger
+        self.ros_camera_interfaces = ros_camera_interfaces
         self.visionOK = True
 
         self._vision_results_dict = {}
@@ -139,7 +141,8 @@ class ImageProcessingHandler:
                              camera_axis_1:str, 
                              camera_axis_2:str, 
                              camera_axis_1_angle:float, 
-                             camera_axis_2_angle:str):
+                             camera_axis_2_angle:str,
+                             camera_config: dict = None):
         
         self.pixelsize = pixelsize
         self.magnification = magnification
@@ -151,6 +154,73 @@ class ImageProcessingHandler:
         self.ROI_CS_CV_top_left_y = None
         self.ROI_CS_CV_bottom_right_x = None
         self.ROI_CS_CV_bottom_right_y = None
+
+        if camera_config is not None and self.ros_camera_interfaces is not None:
+            interfaces = self.ros_camera_interfaces
+
+            interfaces.exposure_time_interface.init(
+                config=camera_config.get("exposure_time", {})
+            )
+            self.set_camera_exposure_time = (
+                interfaces.exposure_time_interface.set_camera_exposure_time
+            )
+
+            interfaces.set_coax_light_bool_interface.init(
+                config=camera_config.get("set_coax_light_bool", {})
+            )
+            self.set_camera_coax_light_bool = (
+                interfaces.set_coax_light_bool_interface.set_coax_light
+            )
+
+            interfaces.set_coax_light_interface.init(
+                config=camera_config.get("set_coax_light", {})
+            )
+            self.set_camera_coax_light = (
+                interfaces.set_coax_light_interface.set_coax_light
+            )
+
+            interfaces.set_ring_light_interfaces.init(
+                config=camera_config.get("ring_light", {})
+            )
+            self.set_ring_light = (
+                interfaces.set_ring_light_interfaces.set_ring_light
+            )
+
+    def set_camera_parameter_from_file(self, file_path: str):
+        """Set the camera parameters from a camera configuration YAML file."""
+        with open(file_path, "r", encoding="utf-8") as file:
+            file_data = yaml.safe_load(file)
+
+        if not isinstance(file_data, dict) or not isinstance(
+            file_data.get("camera_params"), dict
+        ):
+            raise ValueError(
+                f"Camera configuration '{file_path}' must contain a "
+                "'camera_params' mapping."
+            )
+        
+        config = file_data["camera_params"]
+        parameter_names = (
+            "pixelsize",
+            "magnification",
+            "camera_axis_1",
+            "camera_axis_2",
+            "camera_axis_1_angle",
+            "camera_axis_2_angle",
+        )
+        missing_parameters = [
+            parameter for parameter in parameter_names if parameter not in config
+        ]
+        if missing_parameters:
+            raise ValueError(
+                f"Camera configuration '{file_path}' is missing required "
+                f"parameters: {', '.join(missing_parameters)}."
+            )
+
+        self.set_camera_parameter(
+            **{parameter: config[parameter] for parameter in parameter_names},
+            camera_config=config,
+        )
 
     def set_image_output_config(self, screen_heigt:int, show_input_and_output_image: bool):
         self.screen_height = screen_heigt
@@ -300,7 +370,7 @@ class ImageProcessingHandler:
 
         # 3. Get unique values
         unique_values = np.unique(image)
-        print("Unique values:", unique_values)
+        #print("Unique values:", unique_values)
 
         # 4. Accept if it's either {0}, {255}, or {0, 255}
         binary_values = {0, 255}
@@ -457,6 +527,24 @@ class ImageProcessingHandler:
                 self.logger.error("Using '-' for camera angle setting is deprecated. Use '++' instead!")
             
         return x_val_c, y_val_c
+
+    def CS_CV_Angle_TO_Camera(self, angle_deg: float) -> float:
+        """Convert a relative OpenCV-image rotation to the camera-axis sign.
+
+        Matcher angles are measured in pixel coordinates, where positive
+        rotations are clockwise because y points down.  A camera coordinate
+        system whose second axis is counter-clockwise from its first axis uses
+        the opposite sign.  Reversing the second axis preserves the OpenCV
+        sign.  ``camera_axis_1_angle`` is intentionally not applied: rotating
+        a coordinate basis does not change a relative rotation.
+        """
+        if self.camera_axis_2_angle == "+":
+            return -float(angle_deg)
+        if self.camera_axis_2_angle in {"-", "++"}:
+            return float(angle_deg)
+        raise ValueError(
+            "camera_axis_2_angle must be '+', '-', or '++' to convert an angle"
+        )
     
     def CS_Image_TO_Pixel(self, x_val_i, y_val_i):
         """

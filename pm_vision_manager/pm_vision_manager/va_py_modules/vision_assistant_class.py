@@ -187,7 +187,10 @@ class VisionProcessClass:
 
         self.br = CvBridge()
         self.ros_camera_interfaces = CameraRosInterfaces(self.vision_node)
-        self.image_processing_handler = ImageProcessingHandler(self.vision_node.get_logger())
+        self.image_processing_handler = ImageProcessingHandler(
+            self.vision_node.get_logger(),
+            ros_camera_interfaces=self.ros_camera_interfaces,
+        )
 
         # create the image processing handler for cross validation
         self.image_processing_handler_cross_val = ImageProcessingHandler(self.vision_node.get_logger())
@@ -720,7 +723,8 @@ class VisionProcessClass:
                                                                camera_axis_1=config["camera_axis_1"],
                                                                camera_axis_2=config["camera_axis_2"],
                                                                camera_axis_1_angle=config["camera_axis_1_angle"],
-                                                               camera_axis_2_angle=config["camera_axis_2_angle"])
+                                                               camera_axis_2_angle=config["camera_axis_2_angle"],
+                                                               camera_config=config)
             
             self.image_processing_handler_cross_val.set_camera_parameter(pixelsize=config["pixelsize"],
                                                                 magnification=config["magnification"],
@@ -728,22 +732,6 @@ class VisionProcessClass:
                                                                 camera_axis_2=config["camera_axis_2"],
                                                                 camera_axis_1_angle=config["camera_axis_1_angle"],
                                                                 camera_axis_2_angle=config["camera_axis_2_angle"])
-
-            self.ros_camera_interfaces.exposure_time_interface.init(config=config.get('exposure_time', {}))
-            self.image_processing_handler.set_camera_exposure_time = self.ros_camera_interfaces.exposure_time_interface.set_camera_exposure_time
-            
-            self.ros_camera_interfaces.set_coax_light_bool_interface.init(config=config.get('set_coax_light_bool', {}))
-            self.image_processing_handler.set_camera_coax_light_bool = self.ros_camera_interfaces.set_coax_light_bool_interface.set_coax_light
-
-            self.ros_camera_interfaces.set_coax_light_interface.init(config=config.get('set_coax_light', {}))
-            
-            #if self.ros_camera_interfaces.set_coax_light_interface.available:
-            self.image_processing_handler.set_camera_coax_light = self.ros_camera_interfaces.set_coax_light_interface.set_coax_light
-
-            self.ros_camera_interfaces.set_ring_light_interfaces.init(config=config.get('ring_light', {}))
-            
-            #if self.ros_camera_interfaces.set_ring_light_interfaces.available:
-            self.image_processing_handler.set_ring_light = self.ros_camera_interfaces.set_ring_light_interfaces.set_ring_light
 
             self.vision_node.get_logger().info("Camera config loaded!")
             return True

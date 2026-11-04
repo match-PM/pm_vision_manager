@@ -1355,7 +1355,10 @@ def picture_reference_matcher(
     point.axis_value_2 = y_camera
     point.axis_suffix_1 = image_processing_handler.camera_axis_1
     point.axis_suffix_2 = image_processing_handler.camera_axis_2
-    point.angle = float(result["angle"])
+    camera_angle = image_processing_handler.CS_CV_Angle_TO_Camera(
+        result["angle"]
+    )
+    point.angle = camera_angle
     image_processing_handler.append_vision_obj_to_results(point)
 
     score = float(result["score"])
@@ -1377,7 +1380,7 @@ def picture_reference_matcher(
     image_processing_handler.append_vision_process_debug(
         "PictureReferenceMatcher: "
         f"reference='{reference_path.name}', x={x:.2f}px, y={y:.2f}px, "
-        f"angle={result['angle']:.3f}deg, score={score:.6f}, "
+        f"angle={camera_angle:.3f}deg, score={score:.6f}, "
         f"pyramid_levels={derived['pyramid_levels']}, "
         f"feature_radius={derived['feature_radius']:.0f}px"
     )
