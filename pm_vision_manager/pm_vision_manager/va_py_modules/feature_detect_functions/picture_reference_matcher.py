@@ -95,13 +95,23 @@ class _ChamferSearchEngine:
             return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         return img
 
-    def _gradient_magnitude(self, gray):
+    def _gradient_magnitude(self, gray, ignore_border=0):
 
         gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
         gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
         mag = cv2.magnitude(gx, gy)
 
-        hi = float(np.percentile(mag, self.edge_percentile))
+        # When template borders are ignored, do not let strong gradients in
+        # those ineligible pixels determine the percentile threshold. This is
+        # especially important for keypoints on a reference boundary: a crop
+        # can contain a strong edge only in its first rows, suppressing all
+        # weaker (but usable) interior edges before the border is removed.
+        border = max(0, int(ignore_border))
+        threshold_source = mag
+        if border > 0 and min(mag.shape) > 2 * border:
+            threshold_source = mag[border:-border, border:-border]
+
+        hi = float(np.percentile(threshold_source, self.edge_percentile))
         if hi <= 0:
             hi = 1.0
 
@@ -109,8 +119,10 @@ class _ChamferSearchEngine:
 
         return edges
 
-    def _edges(self, img):
-        return self._gradient_magnitude(self._to_gray(img))
+    def _edges(self, img, ignore_border=0):
+        return self._gradient_magnitude(
+            self._to_gray(img), ignore_border=ignore_border
+        )
 
     def edge_distance(self, img):
 
@@ -154,7 +166,9 @@ class _ChamferSearchEngine:
             y1 = min(template.shape[0], int(np.ceil(keypoint_y + radius_y)))
             edge_source = template[offset_y:y1, offset_x:x1]
 
-        edges = self._edges(edge_source)
+        edges = self._edges(
+            edge_source, ignore_border=self.ignore_border
+        )
 
         # Suppress border of the cropped image
         # (often picked up as a strong edge)
@@ -169,8 +183,17 @@ class _ChamferSearchEngine:
         )
 
         if len(pts) == 0:
-            raise RuntimeError(
-                "No template edges detected"
+            keypoint_context = ""
+            if self.reference_keypoint is not None:
+                keypoint_context = (
+                    " near reference keypoint "
+                    f"({float(self.reference_keypoint[0]):.1f}, "
+                    f"{float(self.reference_keypoint[1]):.1f})"
+                )
+            raise PictureReferenceMatcherError(
+                "No usable template edges detected"
+                f"{keypoint_context}. Choose a keypoint with visible "
+                "contrast inside the reference image."
             )
 
         # y,x -> x,y
