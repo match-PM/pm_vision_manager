@@ -40,6 +40,12 @@ SUPPORTED_TYPES = [".png", ".jpg", ".jpeg", ".bmp"]
 
 DARK_FRAME_MAX_MEAN = 3.0
 DARK_FRAME_MAX_PERCENTILE_99 = 10.0
+# Mean and p99 cannot see small bright features (e.g. a laser spot on a dark
+# background covers far less than 1 % of the image). A frame is therefore only
+# treated as black if it also has fewer than DARK_FRAME_MIN_BRIGHT_PIXELS pixels
+# above DARK_FRAME_BRIGHT_PIXEL_LEVEL. The pixel count tolerates a few hot pixels.
+DARK_FRAME_BRIGHT_PIXEL_LEVEL = 50.0
+DARK_FRAME_MIN_BRIGHT_PIXELS = 20
 DARK_FRAME_RETRY_COUNT = 6
 DARK_FRAME_RETRY_TIMEOUT_SEC = 2.0
 
@@ -445,8 +451,20 @@ class VisionProcessClass:
 
     @staticmethod
     def _get_frame_brightness(image: np.ndarray) -> tuple[float, float]:
-        if image is None or image.size == 0:
+        brightness_image = VisionProcessClass._get_brightness_image(image)
+        if brightness_image is None:
             return 0.0, 0.0
+
+        return (
+            float(np.mean(brightness_image)),
+            float(np.percentile(brightness_image, 99.0)),
+        )
+
+    @staticmethod
+    def _get_brightness_image(image: np.ndarray):
+        """Return the per-pixel brightness scaled to 0..255, or None for an empty image."""
+        if image is None or image.size == 0:
+            return None
 
         if image.ndim == 3:
             brightness_image = np.max(image[..., :3], axis=2)
@@ -459,10 +477,7 @@ class VisionProcessClass:
         elif np.issubdtype(image.dtype, np.integer) and np.iinfo(image.dtype).max > 255:
             brightness_image = brightness_image * (255.0 / np.iinfo(image.dtype).max)
 
-        return (
-            float(np.mean(brightness_image)),
-            float(np.percentile(brightness_image, 99.0)),
-        )
+        return brightness_image
 
     @classmethod
     def _is_frame_too_dark(cls, image: np.ndarray) -> tuple[bool, float, float]:
@@ -471,6 +486,13 @@ class VisionProcessClass:
             mean_brightness <= DARK_FRAME_MAX_MEAN
             and percentile_99 <= DARK_FRAME_MAX_PERCENTILE_99
         )
+        if is_too_dark:
+            # A small bright feature (laser spot) makes the frame usable.
+            brightness_image = cls._get_brightness_image(image)
+            if brightness_image is not None:
+                bright_pixels = int(np.count_nonzero(brightness_image >= DARK_FRAME_BRIGHT_PIXEL_LEVEL))
+                if bright_pixels >= DARK_FRAME_MIN_BRIGHT_PIXELS:
+                    is_too_dark = False
         return is_too_dark, mean_brightness, percentile_99
 
     def _wait_for_usable_camera_image(
