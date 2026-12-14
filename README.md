@@ -30,6 +30,39 @@ sudo apt install libxcb-cursor0
 ```
 * Go into the pm_vision_manager folder in your workspace and configure the node as described in the pm_vision_manager/pm_vision_manager/README.me
 
+## 4. Large camera images (GigE cameras, e.g. Basler 2592x1944)
+
+### Increase the UDP receive buffer of the system
+The default Linux UDP receive buffer (`net.core.rmem_max` = 212 KB) is far too small for
+large camera images. GigE camera streams and the ROS 2 (DDS) transport of the images then
+lose network packets, and every lost packet costs a whole frame: the image topic arrives
+with only a fraction of the camera frame rate. Check the counter `RcvbufErrors` in
+`/proc/net/snmp` (it grows with every packet the kernel had to drop).
+
+Set a 32 MB buffer (takes effect immediately):
+```
+sudo sysctl -w net.core.rmem_max=33554432 net.core.rmem_default=33554432
+```
+Keep it after a reboot:
+```
+echo -e "net.core.rmem_max=33554432\nnet.core.rmem_default=33554432" | sudo tee /etc/sysctl.d/60-gige-camera.conf
+```
+Restart the camera nodes and all nodes that subscribe to the images afterwards: the new
+buffer size only applies to sockets created after the change.
+
+### Image subscription reliability (camera config)
+The camera configs (`camera_params` in e.g. `pm_robot_basler_top_cam_1.yaml`) have the key
+`subscription_reliability`:
+* `reliable` (default if the key is missing): lost image fragments are resent, so every
+  frame arrives. Only the newest frame is kept (queue depth 1). Requires a reliable
+  publisher, which the pylon camera driver is.
+* `best_effort`: a frame is dropped if any of its fragments is lost. Use it only for
+  publishers that publish best effort, because a reliable subscription does not connect
+  to a best-effort publisher.
+
+`ros2 topic hz` subscribes best effort, so for large images it shows a much lower rate
+than a reliable subscriber receives.
+
 ## Notes
 VS CODE gnome-terminal Issue
 unset GTK_PATH

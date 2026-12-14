@@ -263,13 +263,23 @@ class VisionProcessClass:
         self.topic_timer.cancel()
         self.timer_active = False
 
+    def _camera_subscription_qos(self) -> QoSProfile:
+        """QoS for the image subscription, set by subscription_reliability in the camera config."""
+        reliability = getattr(self, "camera_subscription_reliability", "reliable")
+        return QoSProfile(
+            history=QoSHistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=(QoSReliabilityPolicy.BEST_EFFORT if reliability == "best_effort"
+                         else QoSReliabilityPolicy.RELIABLE),
+            durability=QoSDurabilityPolicy.VOLATILE)
+
     def _start_vision_subscription(self)->bool:
         self.subscription_active = True
         self.subscription = self.vision_node.create_subscription(
             Image,
             self.camera_subscription_topic,  # defined in camera_config.yaml
             self.topic_cbk,
-            qos_profile=qos_profile_sensor_data,
+            qos_profile=self._camera_subscription_qos(),
             callback_group=self.callback_group_RE)
         self.subscription
         
@@ -739,6 +749,14 @@ class VisionProcessClass:
             config = FileData["camera_params"]
             self.camera_id = config["cameraname"]
             self.camera_subscription_topic = config["subscription_topic"]
+            # 'reliable' (default) receives every frame of large images; 'best_effort'
+            # drops a whole frame whenever one of its network fragments is lost.
+            reliability = str(config.get("subscription_reliability", "reliable")).lower()
+            if reliability not in ("reliable", "best_effort"):
+                raise ValueError(
+                    f"subscription_reliability must be 'reliable' or 'best_effort', "
+                    f"not '{reliability}'")
+            self.camera_subscription_reliability = reliability
 
             self.image_processing_handler.set_camera_parameter(pixelsize=config["pixelsize"],
                                                                magnification=config["magnification"],

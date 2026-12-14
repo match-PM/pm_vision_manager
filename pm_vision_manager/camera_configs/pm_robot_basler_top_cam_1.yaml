@@ -6,6 +6,7 @@ camera_params:
   camera_axis_2: 'y'
   camera_axis_1_angle: 0                # Starting from normal 'x' in math. positive direction
   camera_axis_2_angle: '+'              # '+' -> 90 degree; '-' -> -90 degree 
+  subscription_reliability: reliable
   subscription_topic: 'Camera_Top_View/pylon_ros2_camera_node/image_raw'
     
   exposure_time:
